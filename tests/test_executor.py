@@ -1,5 +1,6 @@
 """Executor com corretora simulada: diário, limites de risco e escolha de conta."""
 import threading
+from dataclasses import replace
 
 import pytest
 
@@ -293,12 +294,12 @@ def test_conta_invalida():
 def test_registro_nao_confunde_estrategias_vigiadas_com_operacoes(cfg, banco, cliente):
     """O usuário leu '6 entradas no plano' como 6 operações: o texto precisa deixar a diferença clara."""
     cfg.risco.max_operacoes_dia = 2
-    outra = entrada(tipo="exploracao", estrategia="padrao_cores", params={"padrao": "AAB", "direcao": "call"},
-                    sessao="ny")
+    outra = entrada(tipo="exploracao", estrategia="padrao_cores", params={"padrao": "AAB", "direcao": "call"})
     _, mensagens = rodar(cfg, banco, cliente, plano(entrada(), outra), exploracao=True, minutos=600)
     texto = "\n".join(mensagens)
-    assert "Vigiando 2 estratégia(s) do plano" in texto and "entrada(s)" not in texto
-    assert "não operações" in texto and "uma operação por vez" in texto
+    assert "Plano com 2 estratégia(s): 1 aprovada(s) e 1 candidata(s) de exploração" in texto
+    assert "entrada(s)" not in texto and "Vigiando agora" in texto
+    assert "não são operações" in texto and "uma operação por vez" in texto
     assert "- Sequência em PLANT: expira em 1 min, opera em qualquer horário (aprovada)" in texto
     assert "- Padrão de velas em PLANT: expira em 1 min, opera em" in texto and "(exploração)" in texto
     assert texto.count("Aberta:") == 2  # as operações de verdade aparecem como 'Aberta'
@@ -424,3 +425,50 @@ def test_lista_de_ativos_lenta_nao_e_tratada_como_queda(cfg, banco, mercado):
     assert c.chamadas >= 5 and resumo["operacoes"] > 5  # seguiu operando com a lista anterior
     assert "demorou a mandar a lista de ativos" in texto
     assert "A conexão com a corretora caiu" not in texto and "Conexão restabelecida" not in texto
+
+
+# ------------------------------------------------------------------ o que o console de 08/12 mostrou
+def _ativos_com_fechados(fechados: set[str]):
+    class Cliente(ClienteSimulado):
+        def ativos(self):
+            return [replace(a, aberto=a.nome not in fechados) for a in super().ativos()]
+    return Cliente
+
+
+def test_candidata_com_ativo_fechado_da_lugar_a_reserva(cfg, banco):
+    """Em 08/12 as 6 candidatas do plano estavam em ativos fechados e o bot passou 2 horas parado."""
+    serie = {nome: gerar_velas(3 * 1440, semente=i + 30, fim_ts=FIM, reversao_apos=3, forca=0.2)
+             for i, nome in enumerate(("FECHADO1", "FECHADO2", "ABERTO"))}
+    Cliente = _ativos_com_fechados({"FECHADO1", "FECHADO2"})
+    c = Cliente(serie, inicio_ts=FIM - 2 * 1440 * 60)
+    cfg.operacao.max_candidatos_exploracao = 2
+    cfg.risco.max_operacoes_dia = 3
+    entradas = [entrada(tipo="exploracao", ativo=a) for a in ("FECHADO1", "FECHADO2", "ABERTO")]
+    resumo, mensagens = rodar(cfg, banco, c, plano(*entradas), exploracao=True, minutos=600)
+    texto = " | ".join(mensagens)
+    assert resumo["operacoes"] > 0, "a reserva com ativo aberto precisa operar"
+    assert {o["ativo"] for o in banco.operacoes()} == {"ABERTO"}
+    assert "Vigiando agora 1 estratégia(s) (2 do plano estão com o ativo fechado" in texto
+    assert "fechado agora, pulando" not in texto
+
+
+def test_vigia_no_maximo_o_limite_de_candidatas(cfg, banco):
+    serie = {nome: gerar_velas(3 * 1440, semente=i + 40, fim_ts=FIM) for i, nome in enumerate(("A1", "A2", "A3"))}
+    c = ClienteSimulado(serie, inicio_ts=FIM - 2 * 1440 * 60)
+    cfg.operacao.max_candidatos_exploracao = 2
+    entradas = [Entrada.de_dict(entrada(tipo="exploracao", ativo=a)) for a in ("A1", "A2", "A3")]
+    ex = Executor(cfg, banco, c, plano(), exploracao=True, log=lambda _: None)
+    ex._atualizar_ativos(forcar=True)
+    instante = (int(c.agora()) // 60 + 1) * 60
+    assert [e.ativo for e in ex._escolher(entradas, instante)] == ["A1", "A2"]
+    ex._castigo["A1"] = c.agora() + 600  # problema recente com o A1: a reserva entra no lugar
+    assert [e.ativo for e in ex._escolher(entradas, instante)] == ["A2", "A3"]
+
+
+def test_sem_nenhuma_estrategia_possivel_avisa_uma_vez(cfg, banco):
+    serie = {"FECHADO1": gerar_velas(3 * 1440, semente=50, fim_ts=FIM)}
+    c = _ativos_com_fechados({"FECHADO1"})(serie, inicio_ts=FIM - 2 * 1440 * 60)
+    _, mensagens = rodar(cfg, banco, c, plano(entrada(tipo="exploracao", ativo="FECHADO1")), exploracao=True,
+                         minutos=120)
+    avisos = [m for m in mensagens if "Nenhuma das 1 estratégias do plano pode operar agora" in m]
+    assert len(avisos) == 1

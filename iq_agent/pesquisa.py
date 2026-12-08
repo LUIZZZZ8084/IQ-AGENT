@@ -29,6 +29,9 @@ from .filtros import SESSOES, VOLS, mascara_sessao, mascara_vol, razao_vol
 from .velas import Velas
 
 MIN_VELAS = 500
+# Para cada candidata vigiada, quantas de reserva vão no plano. Muitos ativos ficam fechados
+# por horas (pares "-op" à tarde, ações fora do pregão); sem reserva o bot pode passar o dia parado.
+RESERVA_POR_CANDIDATA = 3
 
 
 @dataclass
@@ -222,8 +225,12 @@ def _entradas_do_modelo(h: Hipotese, tipo: str, info_ativos: dict | None, limite
 
 
 def montar_plano(hipoteses: list[Hipotese], max_exploracao: int, info_ativos: dict | None = None,
-                 max_ativos_modelo: int = 10) -> list[dict]:
+                 max_ativos_modelo: int = 10, reserva: int = 0) -> list[dict]:
     """Entradas do plano: primeiro as aprovadas, depois as candidatas de exploração (só demo).
+
+    Vão para o plano `max_exploracao + reserva` candidatas, na ordem de preferência. O
+    executor vigia as `max_exploracao` primeiras que puderem operar no momento (ativo
+    aberto e dentro do horário); as de reserva entram quando as de cima estão paradas.
 
     Entre as candidatas vêm primeiro as aprovadas hoje que aguardam confirmação; as demais
     seguem a ordem do valor esperado com o placar ao vivo somado. Quem a ficha tirou do
@@ -240,7 +247,7 @@ def montar_plano(hipoteses: list[Hipotese], max_exploracao: int, info_ativos: di
     candidatas = sorted((h for h in hipoteses if h.testavel and not h.aprovado and h.config is not None
                          and not ficha(h).get("fora")),
                         key=lambda h: (bool(ficha(h).get("confirmando")), nota_de_ordem(h)),
-                        reverse=True)[:max_exploracao]
+                        reverse=True)[:max_exploracao + max(0, reserva)]
     plano = []
     for tipo, lista, limite in (("aprovado", aprovadas, max_ativos_modelo), ("exploracao", candidatas, 2)):
         for h in lista:
@@ -363,7 +370,8 @@ def pesquisar(banco: Banco, cfg: Config, log: Callable[[str], None] = print,
     run_id = datetime.fromtimestamp(agora, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     plano = {"run_id": run_id, "gerado_em": int(agora),
              "entradas": montar_plano(hipoteses, cfg.operacao.max_candidatos_exploracao, info_ativos,
-                                      cfg.ml.max_ativos_plano)}
+                                      cfg.ml.max_ativos_plano,
+                                      reserva=RESERVA_POR_CANDIDATA * cfg.operacao.max_candidatos_exploracao)}
     registro = [asdict(h) | {"n": h.n} for h in hipoteses]
     if salvar:
         banco.salvar_pesquisa(run_id, agora, resumo, registro, plano)

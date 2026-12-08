@@ -147,6 +147,7 @@ class Executor:
         self._ultimo_aviso = ""
         self._ordens_com_problema = 0
         self._castigo: dict[str, float] = {}  # ativo -> instante até o qual não tentar de novo
+        self._vigiadas: tuple | None = None  # chaves das estratégias vigiadas no último minuto
         self.resumo = {"operacoes": 0, "vitorias": 0, "derrotas": 0, "empates": 0, "lucro": 0.0}
 
     # ------------------------------------------------------------ preparação
@@ -254,18 +255,67 @@ class Executor:
         if novo:
             self.plano = novo
             entradas = self.entradas(agora)
-            self.log(f"Plano do dia atualizado: {len(entradas)} estratégia(s) em observação.")
+            self.log("Plano do dia atualizado.")
             self._listar(entradas)
         return entradas
 
     def _listar(self, entradas: list[Entrada]) -> None:
-        """Mostra o que o bot está vigiando. Cada linha é uma estratégia, não uma operação."""
+        """Resume o plano. As estratégias vigiadas aparecem a cada troca (ver _mostrar_vigiadas)."""
+        aprovadas = sum(e.tipo == "aprovado" for e in entradas)
+        exploracao = len(entradas) - aprovadas
+        n = self.cfg.operacao.max_candidatos_exploracao
+        texto = f"Plano com {len(entradas)} estratégia(s): {aprovadas} aprovada(s)"
+        if exploracao:
+            texto += (f" e {exploracao} candidata(s) de exploração, em ordem de preferência. Vigio até {n} "
+                      f"candidatas por vez: as primeiras da lista que estiverem com o ativo aberto e no horário. "
+                      f"As outras ficam de reserva para quando essas pararem")
+        self.log(texto + ".")
+        self._vigiadas = None  # a próxima conferência mostra quais estão sendo vigiadas
+
+    @staticmethod
+    def _descrever(e: Entrada) -> str:
+        nome = NOMES_CURTOS.get(e.estrategia, e.estrategia)
+        tipo = "aprovada" if e.tipo == "aprovado" else "exploração"
+        memoria = ficha.descrever(e.ficha)
+        return (f"  - {nome} em {e.ativo}: expira em {e.exp_min} min, opera em {descrever_sessao(e.sessao)} "
+                f"({tipo}{'; ' + memoria if memoria else ''})")
+
+    def _pode_agora(self, e: Entrada, instante: int) -> bool:
+        ativo = self._vivos.get(e.ativo)
+        return (ativo is not None and ativo.aberto and sessao_inclui(e.sessao, instante)
+                and self.cliente.agora() >= self._castigo.get(e.ativo, 0.0))
+
+    def _escolher(self, entradas: list[Entrada], instante: int) -> list[Entrada]:
+        """Estratégias vigiadas agora: as aprovadas que podem operar e, das candidatas de
+        exploração, as primeiras do plano que podem operar, até o limite configurado."""
+        limite = self.cfg.operacao.max_candidatos_exploracao
+        saida, explorando = [], 0
         for e in entradas:
-            nome = NOMES_CURTOS.get(e.estrategia, e.estrategia)
-            tipo = "aprovada" if e.tipo == "aprovado" else "exploração"
-            memoria = ficha.descrever(e.ficha)
-            self.log(f"  - {nome} em {e.ativo}: expira em {e.exp_min} min, opera em {descrever_sessao(e.sessao)} "
-                     f"({tipo}{'; ' + memoria if memoria else ''})")
+            if not self._pode_agora(e, instante):
+                continue
+            if e.tipo == "exploracao":
+                if explorando >= limite:
+                    continue
+                explorando += 1
+            saida.append(e)
+        return saida
+
+    def _mostrar_vigiadas(self, vigiadas: list[Entrada], entradas: list[Entrada]) -> None:
+        """Escreve no registro quais estratégias estão sendo vigiadas, só quando a lista muda."""
+        chaves = tuple(e.chave for e in vigiadas)
+        if chaves == self._vigiadas:
+            return
+        self._vigiadas = chaves
+        if not vigiadas:
+            self.log(f"Nenhuma das {len(entradas)} estratégias do plano pode operar agora: os ativos estão "
+                     f"fechados na corretora ou fora do horário delas. Sigo conferindo a cada minuto.")
+            return
+        paradas = len(entradas) - len(vigiadas)
+        self.log(f"Vigiando agora {len(vigiadas)} estratégia(s)"
+                 + (f" ({paradas} do plano estão com o ativo fechado, fora do horário ou na reserva)" if paradas else "")
+                 + ":")
+        for e in vigiadas:
+            self.log(self._descrever(e))
 
     # ------------------------------------------------------------ laço principal
     def rodar(self, minutos: float | None = None) -> dict:
@@ -290,12 +340,12 @@ class Executor:
         dia = inicio_do_dia(agora)
         gestor = GestorRisco.do_historico(self.risco_cfg, self.cfg.operacao, self._saldo,
                                           self.banco.operacoes(desde=dia, conta=self.conta))
-        self.log(f"Conta {rotulo}: {self._saldo:.2f} {saldo.moeda}. Vigiando {len(entradas)} estratégia(s) do plano"
+        self.log(f"Conta {rotulo}: {self._saldo:.2f} {saldo.moeda}."
                  + (" [SIMULAÇÃO: nenhuma ordem será enviada]" if self.simular else ""))
         self._listar(entradas)
         if entradas:
-            self.log("Essas são as estratégias vigiadas, não operações. O bot abre uma operação por vez, "
-                     "quando uma delas dá sinal; cada operação aparece abaixo como 'Aberta'.")
+            self.log("Estratégias do plano não são operações. O bot abre uma operação por vez, quando uma "
+                     "das vigiadas dá sinal; cada operação aparece abaixo como 'Aberta'.")
         fim = agora + minutos * 60 if minutos else None
         falhas = 0
         pausado = False  # True depois de bater um limite do dia, no modo contínuo
@@ -384,9 +434,9 @@ class Executor:
                 raise _Encerrar(decisao.motivo)
             self._avisar(f"Sem operar: {decisao.motivo}")
             return
-        elegiveis = [e for e in entradas
-                     if fronteira % e.tf == 0 and sessao_inclui(e.sessao, fronteira) and e.ativo in self._vivos
-                     and c.agora() >= self._castigo.get(e.ativo, 0.0)]
+        vigiadas = self._escolher(entradas, fronteira)
+        self._mostrar_vigiadas(vigiadas, entradas)
+        elegiveis = [e for e in vigiadas if fronteira % e.tf == 0]
         if not elegiveis:
             return
         ids = sorted({self._vivos[e.ativo].id for e in elegiveis})
