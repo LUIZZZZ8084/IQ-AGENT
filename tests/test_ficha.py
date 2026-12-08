@@ -187,6 +187,6 @@ def test_executor_usa_a_mesma_regra_e_mostra_a_ficha(cfg, banco):
     entradas = ex.entradas(FIM)
     assert [e.ativo for e in entradas] == ["GBPUSD"]
     assert any("Suspensa por desempenho ao vivo: EURUSD" in m and "5 de 16" in m for m in mensagens)
-    ex._listar(entradas)
-    assert any("ao vivo 3 de 4, +1.55" in m and "acima do necessário em 2 de 2" in m for m in mensagens)
+    linha = ex._descrever(entradas[0])
+    assert "ao vivo 3 de 4, +1.55" in linha and "acima do necessário em 2 de 2" in linha
     assert Entrada.de_dict(outra).taxa == 0.57
